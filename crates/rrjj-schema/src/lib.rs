@@ -106,6 +106,11 @@ pub struct SessionStart {
     pub roots: Vec<String>,
     pub baseline_op: String,
     pub baseline_tree: String,
+    /// Git commit OID (plain hex) that `HEAD` of the watched root's own Git
+    /// repository resolved to when the baseline was captured. Absent when the
+    /// watched root is not a Git work tree root or `HEAD` is unborn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_git_commit: Option<String>,
     pub ignore: Vec<String>,
     pub rrjj_version: String,
     pub jj_lib_version: String,
@@ -259,6 +264,31 @@ mod tests {
         assert_eq!(value["type"], "mark");
         assert_eq!(value["data"]["ref_op"], "op:abc");
         assert_eq!(value["ts"], "2026-07-10T12:30:00.000Z");
+    }
+
+    #[test]
+    fn session_start_base_git_commit_is_optional() {
+        let event: Event = serde_json::from_value(serde_json::json!({
+            "v": 0, "seq": 0, "session_id": "s", "ts": "now",
+            "type": "session_start",
+            "data": {
+                "roots": ["/work"],
+                "baseline_op": "op:a", "baseline_tree": "t:b",
+                "ignore": [], "rrjj_version": "0.1.0",
+                "jj_lib_version": "0.43.0", "jj_store_version": "jj-lib-0.43.0/git"
+            }
+        }))
+        .unwrap();
+        let EventBody::SessionStart(start) = &event.body else {
+            panic!("expected session_start");
+        };
+        assert_eq!(start.base_git_commit, None);
+        assert!(
+            !serde_json::to_value(&event).unwrap()["data"]
+                .as_object()
+                .unwrap()
+                .contains_key("base_git_commit")
+        );
     }
 
     #[test]

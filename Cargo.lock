@@ -2672,6 +2672,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "futures",
+ "git2",
  "globset",
  "jj-lib",
  "notify",

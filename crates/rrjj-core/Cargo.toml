@@ -13,6 +13,7 @@ publish = false
 anyhow.workspace = true
 chrono.workspace = true
 futures.workspace = true
+git2.workspace = true
 globset.workspace = true
 jj-lib.workspace = true
 notify.workspace = true

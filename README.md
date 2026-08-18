@@ -46,6 +46,13 @@ retry converges.
 The Git server owns object storage, scaling, retention, and garbage collection.
 rrjj owns capture, sequencing, retry, and cross-sink flush semantics.
 
+Recording starts with an explicit full-scan baseline: `session_start` (always
+sequence 0) references the persisted baseline operation and tree, plus the
+watched root's current Git `HEAD` commit as `base_git_commit` when the root is
+itself a Git work tree. This is the timeline's initial full snapshot — the
+same role as rrweb's initial FullSnapshot — and every later checkpoint is an
+incremental diff reachable from it.
+
 The shadow directory contains jj metadata and must be outside the watched
 root. The watched tree receives no `.jj` directory. Normal watcher activity
 snapshots after 1500 ms of quiet or after a 10-second maximum delay by default.

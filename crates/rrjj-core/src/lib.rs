@@ -333,6 +333,7 @@ impl Coordinator {
     ) -> Result<Self> {
         let mut recorder =
             JjRecorder::init(&config.watched_root, &config.shadow_root, &config.ignore).await?;
+        let base_git_commit = base_git_commit(&config.watched_root);
         let baseline = recorder.capture(true, config.max_changes_per_event).await?;
         let mut coordinator = Self {
             config,
@@ -356,6 +357,7 @@ impl Coordinator {
                 roots: vec![coordinator.config.watched_root.display().to_string()],
                 baseline_op: baseline.op,
                 baseline_tree: baseline.tree,
+                base_git_commit,
                 ignore: coordinator.config.ignore.clone(),
                 rrjj_version: env!("CARGO_PKG_VERSION").into(),
                 jj_lib_version: JJ_LIB_VERSION.into(),
@@ -768,6 +770,17 @@ fn watcher_path(
         return None;
     }
     Some(relative.to_string_lossy().replace('\\', "/"))
+}
+
+/// Resolve the Git commit that `HEAD` of the watched root's own repository
+/// points at, if the root itself is a Git work tree. Returns the plain hex
+/// OID. `None` when the root is not a Git repository root, `HEAD` is unborn,
+/// or the repository cannot be read; baseline capture proceeds regardless.
+fn base_git_commit(watched_root: &Path) -> Option<String> {
+    let repo = git2::Repository::open(watched_root).ok()?;
+    let head = repo.head().ok()?;
+    let commit = head.peel_to_commit().ok()?;
+    Some(commit.id().to_string())
 }
 
 fn absolute(path: &Path) -> Result<PathBuf> {
@@ -1218,6 +1231,70 @@ mod tests {
         assert_eq!(flush.through_seq, events[events.len() - 1].seq);
         assert!(!watched.path().join(".jj").exists());
         assert!(shadow.path().join("repo").exists());
+    }
+
+    #[tokio::test]
+    async fn session_start_records_base_git_commit_for_git_roots() {
+        let watched = tempfile::tempdir().unwrap();
+        let shadow = tempfile::tempdir().unwrap();
+        let repo = git2::Repository::init(watched.path()).unwrap();
+        fs::write(watched.path().join("tracked.txt"), "content").unwrap();
+        let commit_id = {
+            let mut index = repo.index().unwrap();
+            index.add_path(Path::new("tracked.txt")).unwrap();
+            index.write().unwrap();
+            let tree = repo.find_tree(index.write_tree().unwrap()).unwrap();
+            let signature = git2::Signature::now("rrjj test", "rrjj@test.invalid").unwrap();
+            repo.commit(Some("HEAD"), &signature, &signature, "base", &tree, &[])
+                .unwrap()
+        };
+        drop(repo);
+        let sink = Arc::new(MemorySink::default());
+        let handle = start(
+            Config {
+                ignore: vec![".git".into()],
+                ..test_config("git-baseline", &watched, &shadow)
+            },
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+        handle.shutdown("test".into()).await.unwrap();
+        let events = sink.0.lock().unwrap();
+        let EventBody::SessionStart(session_start) = &events[0].body else {
+            panic!("first event must be session_start");
+        };
+        assert_eq!(
+            session_start.base_git_commit.as_deref(),
+            Some(commit_id.to_string().as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn session_start_omits_base_git_commit_for_non_git_and_unborn_roots() {
+        for unborn_git in [false, true] {
+            let watched = tempfile::tempdir().unwrap();
+            let shadow = tempfile::tempdir().unwrap();
+            if unborn_git {
+                git2::Repository::init(watched.path()).unwrap();
+            }
+            let sink = Arc::new(MemorySink::default());
+            let handle = start(
+                Config {
+                    ignore: vec![".git".into()],
+                    ..test_config("no-base-commit", &watched, &shadow)
+                },
+                sink.clone(),
+            )
+            .await
+            .unwrap();
+            handle.shutdown("test".into()).await.unwrap();
+            let events = sink.0.lock().unwrap();
+            let EventBody::SessionStart(session_start) = &events[0].body else {
+                panic!("first event must be session_start");
+            };
+            assert_eq!(session_start.base_git_commit, None);
+        }
     }
 
     #[test]
