@@ -53,8 +53,8 @@ pub struct Config {
     pub max_delay: Duration,
     /// When false, watcher activity only accumulates audit context and sets
     /// the dirty bit; checkpoints are taken by explicit control operations
-    /// (`step`, `snap`, `flush`, shutdown) instead of quiescence/max-delay
-    /// timers.
+    /// (checkpoint marks, `snap`, `flush`, shutdown) instead of
+    /// quiescence/max-delay timers.
     pub auto_snapshot: bool,
 }
 
@@ -68,10 +68,27 @@ pub struct Status {
     pub paused: bool,
 }
 
+/// Optional guarantees for a mark. The mark is the implementation-agnostic
+/// unit boundary: what a marker means (an agent tool call, a build stage) is
+/// a consumer convention carried in `label`/`meta`, not coordinator
+/// semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MarkOptions {
+    /// Force a fresh snapshot at mark time; the mark's `ref_op` is exactly
+    /// that snapshot's operation, and the capture never depends on watcher
+    /// notifications having arrived.
+    pub checkpoint: bool,
+    /// Advance the durable watermark past the mark before returning.
+    pub flush: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct StepResult {
-    pub snapshot: Snapshot,
+pub struct MarkOutcome {
     pub mark_seq: u64,
+    pub ref_op: String,
+    /// Present when the mark requested a checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub snapshot: Option<Snapshot>,
     pub status: Status,
 }
 
@@ -82,15 +99,11 @@ pub enum Command {
     Snap {
         reply: oneshot::Sender<Result<Snapshot>>,
     },
-    Step {
-        label: String,
-        meta: Map<String, Value>,
-        reply: oneshot::Sender<Result<StepResult>>,
-    },
     Mark {
         label: String,
         meta: Map<String, Value>,
-        reply: oneshot::Sender<Result<()>>,
+        options: MarkOptions,
+        reply: oneshot::Sender<Result<MarkOutcome>>,
     },
     Flush {
         reply: oneshot::Sender<Result<Status>>,
@@ -255,18 +268,24 @@ impl CoordinatorHandle {
         response.await?
     }
 
-    pub async fn mark(&self, label: String, meta: Map<String, Value>) -> Result<()> {
+    /// Emit a mark with the requested guarantees. `MarkOptions` with both
+    /// `checkpoint` and `flush` set is the durable unit boundary: one
+    /// successful call is one durable, labeled operation.
+    pub async fn mark(
+        &self,
+        label: String,
+        meta: Map<String, Value>,
+        options: MarkOptions,
+    ) -> Result<MarkOutcome> {
         let (reply, response) = oneshot::channel();
-        self.tx.send(Command::Mark { label, meta, reply }).await?;
-        response.await?
-    }
-
-    /// Durable step boundary: forces a fresh snapshot, emits a mark pinned to
-    /// that snapshot's operation, and advances the durable watermark past the
-    /// mark. One successful step is one durable, labeled operation.
-    pub async fn step(&self, label: String, meta: Map<String, Value>) -> Result<StepResult> {
-        let (reply, response) = oneshot::channel();
-        self.tx.send(Command::Step { label, meta, reply }).await?;
+        self.tx
+            .send(Command::Mark {
+                label,
+                meta,
+                options,
+                reply,
+            })
+            .await?;
         response.await?
     }
 
@@ -403,12 +422,13 @@ impl Coordinator {
                     let result = self.snapshot().await;
                     let _ = reply.send(result);
                 }
-                Command::Step { label, meta, reply } => {
-                    let result = self.step(label, meta).await;
-                    let _ = reply.send(result);
-                }
-                Command::Mark { label, meta, reply } => {
-                    let result = self.mark(label, meta).await;
+                Command::Mark {
+                    label,
+                    meta,
+                    options,
+                    reply,
+                } => {
+                    let result = self.mark(label, meta, options).await;
                     let _ = reply.send(result);
                 }
                 Command::Flush { reply } => {
@@ -423,9 +443,9 @@ impl Coordinator {
                     self.drain_audit();
                     self.paused = false;
                     let result = async {
-                        // In step mode nothing was deferred by pause: capture
-                        // stays owned by explicit steps, so resume must not
-                        // introduce an unmarked checkpoint.
+                        // In manual mode nothing was deferred by pause:
+                        // capture stays owned by explicit control operations,
+                        // so resume must not introduce an unmarked checkpoint.
                         while self.config.auto_snapshot && self.pending_snapshot {
                             self.snapshot().await?;
                             self.drain_audit();
@@ -484,43 +504,49 @@ impl Coordinator {
         }
     }
 
-    async fn mark(&mut self, label: String, meta: Map<String, Value>) -> Result<()> {
-        self.drain_audit();
-        while self.pending_snapshot {
-            self.snapshot().await?;
+    /// A plain mark is an annotation ordered after any pending snapshot. A
+    /// checkpoint mark forces a fresh capture and pins `ref_op` to exactly
+    /// that snapshot's operation; a flushing mark advances the durable
+    /// watermark past the mark. A call that fails between the snapshot and
+    /// the mark may leave an unmarked snapshot behind; the retried call
+    /// captures and marks a fresh operation, so every successful checkpoint
+    /// mark still owns exactly one marked op.
+    async fn mark(
+        &mut self,
+        label: String,
+        meta: Map<String, Value>,
+        options: MarkOptions,
+    ) -> Result<MarkOutcome> {
+        let snapshot = if options.checkpoint {
+            if self.pending_snapshot_event.is_some() {
+                // Publish the committed-but-unacknowledged checkpoint first so
+                // the mark's own snapshot reflects the tree as of this call.
+                self.snapshot().await?;
+            }
+            Some(self.snapshot().await?)
+        } else {
             self.drain_audit();
-        }
-        self.emit(EventBody::Mark(Mark {
-            label,
-            meta,
-            ref_op: self.recorder.op_id(),
-        }))
-        .await
-    }
-
-    /// One durable operation per finished step: snapshot, then a mark whose
-    /// `ref_op` is exactly that snapshot's operation, then a durable flush
-    /// whose watermark covers the mark. A step that fails midway may leave an
-    /// unmarked snapshot behind; the retried step captures and marks a fresh
-    /// operation, so every successful step still owns exactly one marked op.
-    async fn step(&mut self, label: String, meta: Map<String, Value>) -> Result<StepResult> {
-        if self.pending_snapshot_event.is_some() {
-            // Publish the committed-but-unacknowledged checkpoint first so the
-            // step's own snapshot reflects the tree as of this call.
-            self.snapshot().await?;
-        }
-        let snapshot = self.snapshot().await?;
+            while self.pending_snapshot {
+                self.snapshot().await?;
+                self.drain_audit();
+            }
+            None
+        };
         let mark_seq = self.seq;
+        let ref_op = self.recorder.op_id();
         self.emit(EventBody::Mark(Mark {
             label,
             meta,
-            ref_op: snapshot.op.clone(),
+            ref_op: ref_op.clone(),
         }))
         .await?;
-        self.flush_durable().await?;
-        Ok(StepResult {
-            snapshot,
+        if options.flush {
+            self.flush_durable().await?;
+        }
+        Ok(MarkOutcome {
             mark_seq,
+            ref_op,
+            snapshot,
             status: self.status(),
         })
     }
@@ -1254,7 +1280,10 @@ mod tests {
             )
             .await
             .unwrap();
-        handle.mark("after-edit".into(), Map::new()).await.unwrap();
+        handle
+            .mark("after-edit".into(), Map::new(), MarkOptions::default())
+            .await
+            .unwrap();
         handle.shutdown("test".into()).await.unwrap();
 
         let events = sink.0.lock().unwrap();
@@ -1855,14 +1884,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_orders_snapshot_mark_flush_and_captures_without_notifications() {
+    async fn checkpoint_mark_orders_snapshot_mark_flush_and_captures_without_notifications() {
         let watched = tempfile::tempdir().unwrap();
         let shadow = tempfile::tempdir().unwrap();
         let sink = Arc::new(MemorySink::default());
         let handle = start(
             Config {
                 auto_snapshot: false,
-                ..test_config("step-order", &watched, &shadow)
+                ..test_config("mark-order", &watched, &shadow)
             },
             sink.clone(),
         )
@@ -1871,41 +1900,96 @@ mod tests {
         fs::write(watched.path().join("edited.txt"), "by tool call").unwrap();
         let mut meta = Map::new();
         meta.insert("step".into(), Value::from(12));
-        let result = handle.step("tool_call:edit".into(), meta).await.unwrap();
-        assert_eq!(result.snapshot.changes.len(), 1);
-        assert_eq!(result.snapshot.changes[0].path, "edited.txt");
-
-        let empty = handle
-            .step("tool_call:noop".into(), Map::new())
+        let durable = MarkOptions {
+            checkpoint: true,
+            flush: true,
+        };
+        let result = handle
+            .mark("tool_call:edit".into(), meta, durable)
             .await
             .unwrap();
-        assert!(empty.snapshot.changes.is_empty());
-        assert_ne!(empty.snapshot.op, result.snapshot.op);
+        let snapshot = result.snapshot.clone().expect("checkpoint mark snapshots");
+        assert_eq!(result.ref_op, snapshot.op);
+        assert_eq!(snapshot.changes.len(), 1);
+        assert_eq!(snapshot.changes[0].path, "edited.txt");
+
+        let empty = handle
+            .mark("tool_call:noop".into(), Map::new(), durable)
+            .await
+            .unwrap();
+        let empty_snapshot = empty.snapshot.expect("checkpoint mark snapshots");
+        assert!(empty_snapshot.changes.is_empty());
+        assert_ne!(empty_snapshot.op, snapshot.op);
 
         handle.shutdown("test".into()).await.unwrap();
         let events = sink.0.lock().unwrap();
         assert!(events.windows(2).all(|pair| pair[1].seq == pair[0].seq + 1));
         let snapshot_index = events
             .iter()
-            .position(
-                |event| matches!(&event.body, EventBody::Snapshot(s) if s.op == result.snapshot.op),
-            )
+            .position(|event| matches!(&event.body, EventBody::Snapshot(s) if s.op == snapshot.op))
             .unwrap();
         let EventBody::Mark(mark) = &events[snapshot_index + 1].body else {
-            panic!("mark must immediately follow the step snapshot");
+            panic!("mark must immediately follow the checkpoint snapshot");
         };
         assert_eq!(mark.label, "tool_call:edit");
-        assert_eq!(mark.ref_op, result.snapshot.op);
+        assert_eq!(mark.ref_op, snapshot.op);
         assert_eq!(events[snapshot_index + 1].seq, result.mark_seq);
         let EventBody::Flush(flush) = &events[snapshot_index + 2].body else {
-            panic!("flush must immediately follow the step mark");
+            panic!("flush must immediately follow the checkpoint mark");
         };
-        assert_eq!(flush.op, result.snapshot.op);
+        assert_eq!(flush.op, snapshot.op);
         assert_eq!(flush.through_seq, result.mark_seq + 1);
     }
 
     #[tokio::test]
-    async fn step_mode_watcher_is_dirty_bit_and_audit_only() {
+    async fn plain_and_flush_only_marks_do_not_force_a_checkpoint() {
+        let watched = tempfile::tempdir().unwrap();
+        let shadow = tempfile::tempdir().unwrap();
+        let sink = Arc::new(MemorySink::default());
+        let handle = start(
+            Config {
+                auto_snapshot: false,
+                ..test_config("mark-plain", &watched, &shadow)
+            },
+            sink.clone(),
+        )
+        .await
+        .unwrap();
+        let plain = handle
+            .mark("annotation".into(), Map::new(), MarkOptions::default())
+            .await
+            .unwrap();
+        assert!(plain.snapshot.is_none());
+        let flushed = handle
+            .mark(
+                "durable-annotation".into(),
+                Map::new(),
+                MarkOptions {
+                    checkpoint: false,
+                    flush: true,
+                },
+            )
+            .await
+            .unwrap();
+        assert!(flushed.snapshot.is_none());
+        assert_eq!(flushed.ref_op, plain.ref_op);
+        handle.shutdown("test".into()).await.unwrap();
+        let events = sink.0.lock().unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event.body, EventBody::Snapshot(_))),
+            "marks without the checkpoint guarantee must not capture a clean tree"
+        );
+        let flush_after_mark = events.iter().position(|event| matches!(&event.body, EventBody::Mark(m) if m.label == "durable-annotation")).unwrap() + 1;
+        assert!(matches!(
+            &events[flush_after_mark].body,
+            EventBody::Flush(_)
+        ));
+    }
+
+    #[tokio::test]
+    async fn manual_mode_watcher_is_dirty_bit_and_audit_only() {
         let watched = tempfile::tempdir().unwrap();
         let shadow = tempfile::tempdir().unwrap();
         let sink = Arc::new(MemorySink::default());
@@ -1914,7 +1998,7 @@ mod tests {
                 auto_snapshot: false,
                 quiescence: Duration::from_millis(50),
                 max_delay: Duration::from_millis(100),
-                ..test_config("step-dirty-bit", &watched, &shadow)
+                ..test_config("manual-dirty-bit", &watched, &shadow)
             },
             sink.clone(),
         )
@@ -1936,16 +2020,24 @@ mod tests {
                 .unwrap()
                 .iter()
                 .any(|event| matches!(event.body, EventBody::Snapshot(_))),
-            "quiescence/max-delay timers must not snapshot in step mode"
+            "quiescence/max-delay timers must not snapshot in manual mode"
         );
 
         let result = handle
-            .step("tool_call:edit".into(), Map::new())
+            .mark(
+                "tool_call:edit".into(),
+                Map::new(),
+                MarkOptions {
+                    checkpoint: true,
+                    flush: true,
+                },
+            )
             .await
             .unwrap();
         assert!(
             result
                 .snapshot
+                .expect("checkpoint mark snapshots")
                 .changes
                 .iter()
                 .any(|change| change.path == "edited.txt")
@@ -1963,7 +2055,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_advances_durable_watermark_through_mark() {
+    async fn checkpoint_mark_advances_durable_watermark_through_mark() {
         let watched = tempfile::tempdir().unwrap();
         let shadow = tempfile::tempdir().unwrap();
         let output = tempfile::tempdir().unwrap();
@@ -1989,7 +2081,7 @@ mod tests {
         let handle = start(
             Config {
                 auto_snapshot: false,
-                ..test_config("step-durable", &watched, &shadow)
+                ..test_config("mark-durable", &watched, &shadow)
             },
             sink,
         )
@@ -1997,7 +2089,14 @@ mod tests {
         .unwrap();
         fs::write(watched.path().join("recorded.txt"), "after").unwrap();
         let result = handle
-            .step("tool_call:edit".into(), Map::new())
+            .mark(
+                "tool_call:edit".into(),
+                Map::new(),
+                MarkOptions {
+                    checkpoint: true,
+                    flush: true,
+                },
+            )
             .await
             .unwrap();
 
@@ -2005,17 +2104,17 @@ mod tests {
         assert_eq!(session.manifest().durable_seq, Some(result.mark_seq + 1));
         assert_eq!(
             session.manifest().durable_op.as_deref(),
-            Some(result.snapshot.op.as_str())
+            Some(result.ref_op.as_str())
         );
         let index = session.index();
         assert!(
             index
                 .iter()
                 .any(|entry| entry.kind == "mark" && entry.seq == result.mark_seq),
-            "the step mark must be inside the durable prefix"
+            "the checkpoint mark must be inside the durable prefix"
         );
         session
-            .materialize(&result.snapshot.op, materialized.path())
+            .materialize(&result.ref_op, materialized.path())
             .await
             .unwrap();
         assert_eq!(
@@ -2026,14 +2125,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn step_mode_resume_does_not_emit_unmarked_snapshots() {
+    async fn manual_mode_resume_does_not_emit_unmarked_snapshots() {
         let watched = tempfile::tempdir().unwrap();
         let shadow = tempfile::tempdir().unwrap();
         let sink = Arc::new(MemorySink::default());
         let handle = start(
             Config {
                 auto_snapshot: false,
-                ..test_config("step-resume", &watched, &shadow)
+                ..test_config("manual-resume", &watched, &shadow)
             },
             sink.clone(),
         )

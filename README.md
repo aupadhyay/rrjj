@@ -82,15 +82,17 @@ Marks are lightweight semantic annotations tied to the current operation.
 Flush events and the manifest's `durable_seq`/`durable_op` identify the prefix
 that is safe for readers.
 
-For workloads with discrete units of work — one agent tool call, one build
-step — `rrjj step <label>` is the correctness-first alternative to timer
-tuning: it forces a snapshot scan, emits a mark pinned to that snapshot's
-operation, and flushes the durable watermark past the mark, yielding exactly
-one durable labeled operation per finished step. Start the daemon with
-`--snapshot-mode step` to disable quiescence/max-delay checkpointing entirely;
-the watcher then only maintains the dirty bit (`pending_snapshot` in status)
-and touched-path/overflow audit context. See "Step checkpoints" in
-`schema/v0.md` for the normative contract.
+Marks are also the implementation-agnostic unit boundary. For workloads with
+discrete units of work — one agent tool call, one build stage — request the
+`--checkpoint` and `--flush` guarantees on a mark instead of tuning timers:
+`--checkpoint` forces a snapshot scan and pins the mark to exactly that
+operation, and `--flush` advances the durable watermark past the mark.
+Together they yield exactly one durable labeled operation per finished unit;
+what a marker means is a labeling convention (`label`/`meta`), not recorder
+semantics. Start the daemon with `--snapshot-mode manual` to disable
+quiescence/max-delay checkpointing entirely; the watcher then only maintains
+the dirty bit (`pending_snapshot` in status) and touched-path/overflow audit
+context. See "Checkpoint marks" in `schema/v0.md` for the normative contract.
 
 ## Install
 
@@ -152,7 +154,7 @@ In another terminal:
 ```sh
 target/release/rrjj status --socket /tmp/rrjj.sock
 target/release/rrjj mark tool_call:edit --meta '{"step":12}' --socket /tmp/rrjj.sock
-target/release/rrjj step tool_call:edit --meta '{"step":12}' --socket /tmp/rrjj.sock
+target/release/rrjj mark tool_call:edit --meta '{"step":12}' --checkpoint --flush --socket /tmp/rrjj.sock
 target/release/rrjj snap --socket /tmp/rrjj.sock
 target/release/rrjj flush --socket /tmp/rrjj.sock
 target/release/rrjj pause --socket /tmp/rrjj.sock
@@ -160,11 +162,12 @@ target/release/rrjj resume --socket /tmp/rrjj.sock
 ```
 
 `pause` continues collecting watcher audit context but defers automatic
-checkpointing until resume. `step` is the durable step boundary: snapshot,
-mark referencing that snapshot's operation, then a flush that advances the
-durable watermark past the mark. `--quiescence-ms`, `--max-delay-ms`, and
-repeated `--ignore <glob>` options tune capture; `--snapshot-mode step`
-replaces timer-driven checkpointing with step-driven checkpointing. `.git`, `.jj`, the shadow, spool,
+checkpointing until resume. `mark --checkpoint --flush` is the durable unit
+boundary: snapshot, mark referencing that snapshot's operation, then a flush
+that advances the durable watermark past the mark. `--quiescence-ms`,
+`--max-delay-ms`, and repeated `--ignore <glob>` options tune capture;
+`--snapshot-mode manual` replaces timer-driven checkpointing with
+marker-driven checkpointing. `.git`, `.jj`, the shadow, spool,
 session, and socket paths are always excluded.
 
 ## Git + HTTP remotes

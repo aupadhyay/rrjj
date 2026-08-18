@@ -9,7 +9,7 @@ use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response as HttpResponse};
 use axum::routing::get;
 use clap::{Parser, Subcommand, ValueEnum};
-use rrjj_core::{Config, CoordinatorHandle};
+use rrjj_core::{Config, CoordinatorHandle, MarkOptions};
 use rrjj_reader::Session;
 use rrjj_schema::{FormatMetadata, SCHEMA_VERSION, SESSION_FORMAT_VERSION};
 use rrjj_sinks::{
@@ -52,9 +52,9 @@ enum EventBackend {
 enum SnapshotMode {
     /// Watcher-driven: quiescence/max-delay timers schedule checkpoints.
     Auto,
-    /// Step-driven: the watcher is dirty-bit + audit only; checkpoints come
-    /// from `step`, `snap`, `flush`, and shutdown.
-    Step,
+    /// Marker-driven: the watcher is dirty-bit + audit only; checkpoints come
+    /// from `mark --checkpoint`, `snap`, `flush`, and shutdown.
+    Manual,
 }
 
 #[derive(Debug, Subcommand)]
@@ -119,15 +119,15 @@ enum CliCommand {
         label: String,
         #[arg(long, default_value = "{}")]
         meta: String,
-        #[arg(long, default_value = "/tmp/rrjj.sock")]
-        socket: PathBuf,
-    },
-    /// Durable step boundary: snapshot, mark pinned to that snapshot's
-    /// operation, then flush the durable watermark past the mark.
-    Step {
-        label: String,
-        #[arg(long, default_value = "{}")]
-        meta: String,
+        /// Force a fresh snapshot at mark time; the mark references exactly
+        /// that operation.
+        #[arg(long)]
+        checkpoint: bool,
+        /// Advance the durable watermark past the mark. Combined with
+        /// --checkpoint this is a durable unit boundary: one labeled durable
+        /// operation per finished unit of work.
+        #[arg(long)]
+        flush: bool,
         #[arg(long, default_value = "/tmp/rrjj.sock")]
         socket: PathBuf,
     },
@@ -170,10 +170,10 @@ enum Request {
     Mark {
         label: String,
         meta: Map<String, Value>,
-    },
-    Step {
-        label: String,
-        meta: Map<String, Value>,
+        #[serde(default)]
+        checkpoint: bool,
+        #[serde(default)]
+        flush: bool,
     },
     Flush,
     Pause,
@@ -248,18 +248,21 @@ async fn main() -> Result<()> {
         CliCommand::Mark {
             label,
             meta,
+            checkpoint,
+            flush,
             socket,
         } => {
             let meta = parse_meta(&meta)?;
-            request(&socket, Request::Mark { label, meta }).await
-        }
-        CliCommand::Step {
-            label,
-            meta,
-            socket,
-        } => {
-            let meta = parse_meta(&meta)?;
-            request(&socket, Request::Step { label, meta }).await
+            request(
+                &socket,
+                Request::Mark {
+                    label,
+                    meta,
+                    checkpoint,
+                    flush,
+                },
+            )
+            .await
         }
         CliCommand::Index { session } => print_json(&Session::open(session)?.index()),
         CliCommand::Inspect { session, id } => {
@@ -493,7 +496,7 @@ async fn run_daemon(options: DaemonOptions) -> Result<()> {
             max_changes_per_event: options.max_changes,
             quiescence: Duration::from_millis(options.quiescence_ms),
             max_delay: Duration::from_millis(options.max_delay_ms),
-            auto_snapshot: matches!(options.snapshot_mode, SnapshotMode::Auto),
+            auto_snapshot: !matches!(options.snapshot_mode, SnapshotMode::Manual),
         },
         sink,
     )
@@ -683,13 +686,16 @@ async fn dispatch(request: Request, coordinator: CoordinatorHandle) -> Result<Va
     match request {
         Request::Status => Ok(serde_json::to_value(coordinator.status().await?)?),
         Request::Snap => Ok(serde_json::to_value(coordinator.snap().await?)?),
-        Request::Mark { label, meta } => {
-            coordinator.mark(label, meta).await?;
-            Ok(json!({}))
-        }
-        Request::Step { label, meta } => {
-            Ok(serde_json::to_value(coordinator.step(label, meta).await?)?)
-        }
+        Request::Mark {
+            label,
+            meta,
+            checkpoint,
+            flush,
+        } => Ok(serde_json::to_value(
+            coordinator
+                .mark(label, meta, MarkOptions { checkpoint, flush })
+                .await?,
+        )?),
         Request::Flush => Ok(serde_json::to_value(coordinator.flush().await?)?),
         Request::Pause => Ok(serde_json::to_value(coordinator.pause().await?)?),
         Request::Resume => Ok(serde_json::to_value(coordinator.resume().await?)?),
