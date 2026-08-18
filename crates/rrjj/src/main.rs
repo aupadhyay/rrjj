@@ -48,6 +48,15 @@ enum EventBackend {
     None,
 }
 
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SnapshotMode {
+    /// Watcher-driven: quiescence/max-delay timers schedule checkpoints.
+    Auto,
+    /// Step-driven: the watcher is dirty-bit + audit only; checkpoints come
+    /// from `step`, `snap`, `flush`, and shutdown.
+    Step,
+}
+
 #[derive(Debug, Subcommand)]
 #[expect(
     clippy::large_enum_variant,
@@ -77,6 +86,8 @@ enum CliCommand {
         max_delay_ms: u64,
         #[arg(long = "ignore")]
         ignore: Vec<String>,
+        #[arg(long, value_enum, default_value_t = SnapshotMode::Auto)]
+        snapshot_mode: SnapshotMode,
         #[arg(long, value_enum)]
         checkpoint_backend: Option<CheckpointBackend>,
         #[arg(long, value_enum)]
@@ -105,6 +116,15 @@ enum CliCommand {
         socket: PathBuf,
     },
     Mark {
+        label: String,
+        #[arg(long, default_value = "{}")]
+        meta: String,
+        #[arg(long, default_value = "/tmp/rrjj.sock")]
+        socket: PathBuf,
+    },
+    /// Durable step boundary: snapshot, mark pinned to that snapshot's
+    /// operation, then flush the durable watermark past the mark.
+    Step {
         label: String,
         #[arg(long, default_value = "{}")]
         meta: String,
@@ -151,6 +171,10 @@ enum Request {
         label: String,
         meta: Map<String, Value>,
     },
+    Step {
+        label: String,
+        meta: Map<String, Value>,
+    },
     Flush,
     Pause,
     Resume,
@@ -180,6 +204,7 @@ async fn main() -> Result<()> {
             quiescence_ms,
             max_delay_ms,
             ignore,
+            snapshot_mode,
             checkpoint_backend,
             event_backend,
             git_remote_url,
@@ -202,6 +227,7 @@ async fn main() -> Result<()> {
                 quiescence_ms,
                 max_delay_ms,
                 ignore,
+                snapshot_mode,
                 checkpoint_backend,
                 event_backend,
                 git_remote_url,
@@ -224,11 +250,16 @@ async fn main() -> Result<()> {
             meta,
             socket,
         } => {
-            let meta = serde_json::from_str::<Value>(&meta).context("--meta must be valid JSON")?;
-            let Value::Object(meta) = meta else {
-                return Err(anyhow!("--meta must be a JSON object"));
-            };
+            let meta = parse_meta(&meta)?;
             request(&socket, Request::Mark { label, meta }).await
+        }
+        CliCommand::Step {
+            label,
+            meta,
+            socket,
+        } => {
+            let meta = parse_meta(&meta)?;
+            request(&socket, Request::Step { label, meta }).await
         }
         CliCommand::Index { session } => print_json(&Session::open(session)?.index()),
         CliCommand::Inspect { session, id } => {
@@ -257,6 +288,14 @@ async fn main() -> Result<()> {
     }
 }
 
+fn parse_meta(meta: &str) -> Result<Map<String, Value>> {
+    let meta = serde_json::from_str::<Value>(meta).context("--meta must be valid JSON")?;
+    let Value::Object(meta) = meta else {
+        return Err(anyhow!("--meta must be a JSON object"));
+    };
+    Ok(meta)
+}
+
 struct DaemonOptions {
     root: PathBuf,
     shadow: PathBuf,
@@ -269,6 +308,7 @@ struct DaemonOptions {
     quiescence_ms: u64,
     max_delay_ms: u64,
     ignore: Vec<String>,
+    snapshot_mode: SnapshotMode,
     checkpoint_backend: Option<CheckpointBackend>,
     event_backend: Option<EventBackend>,
     git_remote_url: Option<String>,
@@ -453,6 +493,7 @@ async fn run_daemon(options: DaemonOptions) -> Result<()> {
             max_changes_per_event: options.max_changes,
             quiescence: Duration::from_millis(options.quiescence_ms),
             max_delay: Duration::from_millis(options.max_delay_ms),
+            auto_snapshot: matches!(options.snapshot_mode, SnapshotMode::Auto),
         },
         sink,
     )
@@ -645,6 +686,9 @@ async fn dispatch(request: Request, coordinator: CoordinatorHandle) -> Result<Va
         Request::Mark { label, meta } => {
             coordinator.mark(label, meta).await?;
             Ok(json!({}))
+        }
+        Request::Step { label, meta } => {
+            Ok(serde_json::to_value(coordinator.step(label, meta).await?)?)
         }
         Request::Flush => Ok(serde_json::to_value(coordinator.flush().await?)?),
         Request::Pause => Ok(serde_json::to_value(coordinator.pause().await?)?),
